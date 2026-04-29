@@ -72,6 +72,7 @@ const MAX_SPD     = 4.5;
 const BULLET_SPD  = 6;
 const BULLET_LIFE = 75;
 const SHOOT_CD    = 20;
+const STALL_SPEED = 1.3;
 const FLAG_HIT    = 0.13;
 const FLAG_RECOVER= 0.0008; // flags don't recover in original, but poles stay up
 
@@ -155,14 +156,20 @@ function makePlayer(i) {
     y: GROUND_Y,
     vx:0, vy:0,
     angle: facingRight ? 0 : 180,
-    speed:0,
+    speed:0, airspeed:0,
     airborne: false,
     engineOn: false,
     facingRight,
+    initialFacingRight: facingRight,
     alive: true,
     flagY: 0,
     shootCooldown: 0,
-    stunTimer: 0,
+    stalling: false,
+    stallStartY: 0,
+    stallRecoverable: false,
+    stallTimer: 0,
+    respawning: false,
+    respawnTimer: 0,
     color: PLAYER_COLORS[i],
     nation: PLAYER_NATIONS[i],
   };
@@ -303,76 +310,85 @@ function drawFlag(x, y, nation, color, t=0) {
 
 // Draw a biplane-style plane
 function drawPlane(p) {
-  if (!p.alive) return;
+  if (!p.alive || p.respawning) return;
+
+  // Stall warning label (world-space, unrotated)
+  if (p.stalling && p.airborne && (frame % 14 < 7)) {
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 11px monospace';
+    ctx.fillStyle = p.stallRecoverable ? '#ffff00' : '#ff3333';
+    ctx.fillText(p.stallRecoverable ? 'PULL OUT!' : 'STALL!', p.x, p.y - 38);
+    ctx.textAlign = 'left';
+    ctx.restore();
+  }
+
   ctx.save();
   ctx.translate(p.x, p.y);
-  const rad = p.airborne ? (-p.angle * Math.PI/180) : 0;
+  // Pitch deviation from the plane's own horizon (positive = nose up for right-facing)
+  const pitchAngle = p.angle - (p.initialFacingRight ? 0 : 180);
+  const rad = p.airborne ? (-pitchAngle * Math.PI / 180) : 0;
   ctx.rotate(rad);
   if (!p.facingRight) ctx.scale(-1,1);
 
-  const c  = p.color;
-  const c2 = shadeColor(c,-40);
+  // Flash body red while stalling
+  const flash = p.stalling && (frame % 14 < 7);
+  const c  = flash ? '#ff4444' : p.color;
+  const c2 = shadeColor(flash ? '#ff4444' : p.color, -40);
 
   // Shadow
-  if(p.airborne){
-    ctx.fillStyle='rgba(0,0,0,0.15)';
-    ctx.save(); ctx.scale(1,0.3); ctx.beginPath(); ctx.ellipse(0,30,22,10,0,0,Math.PI*2); ctx.fill(); ctx.restore();
+  if (p.airborne) {
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.save(); ctx.scale(1,0.3);
+    ctx.beginPath(); ctx.ellipse(0,30,22,10,0,0,Math.PI*2); ctx.fill();
+    ctx.restore();
   }
 
   // Upper wing
-  ctx.fillStyle=c2;
+  ctx.fillStyle = c2;
   ctx.fillRect(-6,-14,24,5);
   // Struts
-  ctx.fillStyle='#888';
+  ctx.fillStyle = '#888';
   ctx.fillRect(4,-14,2,10); ctx.fillRect(12,-14,2,10);
   // Body
-  ctx.fillStyle=c;
+  ctx.fillStyle = c;
   ctx.fillRect(-16,-5,34,10);
-  // Nose cowling
-  ctx.fillStyle=c2;
+  // Nose cowling (front = positive-x end)
+  ctx.fillStyle = c2;
   ctx.fillRect(14,-5,6,10);
-  // Prop
-  if(p.engineOn){
-    const a=frame*0.4;
-    ctx.strokeStyle='#ccc'; ctx.lineWidth=2;
-    ctx.save(); ctx.translate(20,0); ctx.rotate(a);
+  // Propeller — spins at the nose (front, x=20)
+  if (p.engineOn) {
+    ctx.strokeStyle = '#ccc'; ctx.lineWidth = 2;
+    ctx.save(); ctx.translate(20,0); ctx.rotate(frame * 0.4);
     ctx.beginPath(); ctx.moveTo(0,-8); ctx.lineTo(0,8); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(-6,0); ctx.lineTo(6,0); ctx.stroke();
     ctx.restore();
   } else {
-    ctx.fillStyle='#999';
+    ctx.fillStyle = '#999';
     ctx.fillRect(19,-7,3,14);
   }
-  // Tail fin
-  ctx.fillStyle=c2;
+  // Tail fin — at back (x=-16), the only thing at that end
+  ctx.fillStyle = c2;
   ctx.beginPath();
-  ctx.moveTo(-16,0); ctx.lineTo(-16,-10); ctx.lineTo(-8,-4); ctx.lineTo(-8,0);
+  ctx.moveTo(-16,0); ctx.lineTo(-16,-13); ctx.lineTo(-5,-4); ctx.lineTo(-5,0);
   ctx.closePath(); ctx.fill();
   // Lower stabilizer
-  ctx.fillStyle=c;
-  ctx.fillRect(-16,4,12,4);
+  ctx.fillStyle = c;
+  ctx.fillRect(-16,4,14,4);
   // Cockpit
-  ctx.fillStyle='rgba(100,200,255,0.8)';
+  ctx.fillStyle = 'rgba(100,200,255,0.85)';
   ctx.fillRect(0,-5,10,5);
-  ctx.fillStyle='rgba(200,240,255,0.5)';
+  ctx.fillStyle = 'rgba(200,240,255,0.5)';
   ctx.fillRect(1,-4,8,3);
-  // Wheel struts (only on ground or low)
-  if(!p.airborne || p.y > GROUND_Y - 10){
-    ctx.fillStyle='#555';
+  // Landing gear (ground only)
+  if (!p.airborne) {
+    ctx.fillStyle = '#555';
     ctx.fillRect(-4,5,3,8); ctx.fillRect(10,5,3,8);
-    ctx.fillStyle='#333';
+    ctx.fillStyle = '#333';
     ctx.beginPath(); ctx.arc(-3,13,4,0,Math.PI*2); ctx.fill();
     ctx.beginPath(); ctx.arc(11,13,4,0,Math.PI*2); ctx.fill();
   }
-  // Engine exhaust
-  if(p.engineOn && p.airborne){
-    const elen=4+Math.random()*8;
-    const g2=ctx.createLinearGradient(-20,0,-20-elen,0);
-    g2.addColorStop(0,'rgba(255,150,0,0.9)');
-    g2.addColorStop(1,'rgba(255,80,0,0)');
-    ctx.fillStyle=g2;
-    ctx.fillRect(-20,-3,-(elen),6);
-  }
+  // No exhaust — tail fin and spinning prop are the clear visual anchors
 
   ctx.restore();
 }
@@ -480,17 +496,36 @@ function drawHUD() {
 }
 
 function drawSpeedIndicator(p) {
-  if(!p.alive || p.airborne) return;
-  const spd = Math.abs(p.speed);
-  const barW = 40;
-  const bx = p.x - barW/2;
-  const by = p.y - 25;
-  ctx.fillStyle='rgba(0,0,0,0.5)';
-  ctx.fillRect(bx,by,barW,6);
-  ctx.fillStyle = spd < TAKEOFF_SPD ? '#44ff44' : '#ffaa00';
-  ctx.fillRect(bx,by,barW*(spd/TAKEOFF_SPD),6);
-  ctx.strokeStyle='#888'; ctx.lineWidth=1;
-  ctx.strokeRect(bx,by,barW,6);
+  if (!p.alive || p.respawning) return;
+  const barW = 44, bx = p.x - barW / 2;
+
+  if (!p.airborne) {
+    // Takeoff speed bar
+    const ratio = Math.min(p.speed / TAKEOFF_SPD, 1);
+    const by = p.y - 26;
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(bx, by, barW, 6);
+    ctx.fillStyle = ratio < 0.8 ? '#44ff44' : '#ffaa00';
+    ctx.fillRect(bx, by, barW * ratio, 6);
+    ctx.strokeStyle = '#888'; ctx.lineWidth = 1;
+    ctx.strokeRect(bx, by, barW, 6);
+  } else {
+    // Airspeed bar in flight — shows stall zone
+    const spd = Math.max(0, p.airspeed);
+    const ratio = Math.min(spd / MAX_SPD, 1);
+    const stallRatio = STALL_SPEED / MAX_SPD;
+    const by = p.y - 30;
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(bx, by, barW, 5);
+    ctx.fillStyle = spd < STALL_SPEED * 1.4 ? '#ff4444' : spd < MAX_SPD * 0.5 ? '#ffaa44' : '#44ff88';
+    ctx.fillRect(bx, by, barW * ratio, 5);
+    // Red stall-speed marker
+    ctx.fillStyle = '#ff2222';
+    ctx.fillRect(bx + barW * stallRatio - 1, by - 1, 2, 7);
+    ctx.strokeStyle = '#888'; ctx.lineWidth = 1;
+    ctx.strokeRect(bx, by, barW, 5);
+  }
+
 }
 
 // ─── MENU ─────────────────────────────────────────────────────────────────────
@@ -681,63 +716,87 @@ function drawGameOver() {
 function updatePlayer(p) {
   if (!p.alive) return;
 
+  // Respawn countdown — plane is invisible and frozen until timer expires
+  if (p.respawning) {
+    if (--p.respawnTimer <= 0) {
+      p.x = p.base.x + p.base.w / 2;
+      p.y = GROUND_Y;
+      p.vx = 0; p.vy = 0; p.speed = 0; p.airspeed = 0;
+      p.facingRight = p.initialFacingRight;
+      p.angle = p.initialFacingRight ? 0 : 180;
+      p.airborne = false; p.engineOn = false;
+      p.stalling = false; p.stallRecoverable = false; p.stallTimer = 0;
+      p.respawning = false;
+    }
+    return;
+  }
+
   const [lk, fk, rk] = BINDINGS[p.id];
-  const fireDown = keys[fk];
-  const leftDown = keys[lk];
+  const fireDown  = keys[fk];
+  const leftDown  = keys[lk];
   const rightDown = keys[rk];
 
   if (!p.airborne) {
-    // X starts engine (one-way — stays on)
+    // ── GROUND ──
     if (fireDown && !p.engineOn) {
       p.engineOn = true;
       startEngineSound(p.id);
     }
-
     if (p.engineOn) {
       const dir = p.facingRight ? 1 : -1;
       p.vx += dir * 0.07;
     }
     p.vx *= 0.98;
-    p.speed = Math.abs(p.vx);
-
-    // Z/C flip facing direction on ground
-    if (leftDown)  p.facingRight = false;
-    if (rightDown) p.facingRight = true;
+    p.speed = p.airspeed = Math.abs(p.vx);
 
     if (p.speed >= TAKEOFF_SPD) {
       p.airborne = true;
       p.vy = -1.5;
-      p.angle = p.facingRight ? 20 : 160;
+      p.angle = p.facingRight ? 5 : 175;
     }
-
     p.shootCooldown = SHOOT_CD;
+
+  } else if (p.stalling) {
+    // ── STALL — no player control, plane free-falls ──
+    if (p.y > p.stallStartY + H / 4) p.stallRecoverable = true;
+    if (p.stallRecoverable && (leftDown || rightDown)) p.stalling = false;
+
+    p.vy += GRAVITY * 1.2;
+    p.vx *= 0.98; p.vy *= 0.98;
+
+    // Nose drops toward the velocity vector naturally
+    const spd = Math.hypot(p.vx, p.vy);
+    if (spd > 0.3) {
+      const velAng = Math.atan2(-p.vy, p.vx) * 180 / Math.PI;
+      let diff = velAng - p.angle;
+      while (diff >  180) diff -= 360;
+      while (diff < -180) diff += 360;
+      p.angle += diff * 0.05;
+    }
+    // No clamp — nose follows velocity freely during stall
+
+    p.speed = p.airspeed = spd;
+
   } else {
-    // Engine locked at full thrust in air
+    // ── NORMAL FLIGHT ──
     p.engineOn = true;
     const rad = p.angle * Math.PI / 180;
     const fwdX = Math.cos(rad), fwdY = -Math.sin(rad);
 
+    // Full thrust always — gravity naturally bleeds speed on climbs
     p.vx += fwdX * THRUST;
     p.vy += fwdY * THRUST;
 
-    // Z = pitch up (CCW), C = pitch down (CW) — naturally inverted for left-facing planes
-    const turnRate = 1.8;
+    // Pitch: Z = up (CCW), C = down (CW)
+    // Right-facing: Z lifts nose; left-facing: naturally inverted (Z drops nose)
+    const turnRate = 2.5;
     if (leftDown)  p.angle += turnRate;
     if (rightDown) p.angle -= turnRate;
-
-    // Gentle auto-level when no input
-    if (!leftDown && !rightDown) {
-      const target = p.facingRight ? 0 : 180;
-      let diff = target - p.angle;
-      while (diff >  180) diff -= 360;
-      while (diff < -180) diff += 360;
-      p.angle += diff * 0.02;
-    }
 
     // Gravity
     p.vy += GRAVITY;
 
-    // Wing lift — tuned so level flight at MAX_SPD cancels gravity
+    // Wing lift proportional to forward speed
     const fwdSpeed = p.vx * fwdX + p.vy * fwdY;
     p.vy -= Math.max(0, fwdSpeed) * 0.020;
 
@@ -752,17 +811,31 @@ function updatePlayer(p) {
       p.speed = MAX_SPD;
     }
 
-    // Kill lateral drift — WW1 aircraft fly where they point, not where momentum carries them
-    const latX = fwdY, latY = -fwdX;
+    // Kill lateral drift — WW1 planes fly where they point
+    const latX =  fwdY, latY = -fwdX;
     const fComp = p.vx * fwdX + p.vy * fwdY;
     const lComp = p.vx * latX + p.vy * latY;
     p.vx = fwdX * fComp + latX * lComp * 0.15;
     p.vy = fwdY * fComp + latY * lComp * 0.15;
 
-    // Sync facing direction with velocity
-    if (Math.abs(p.vx) > 0.3) p.facingRight = p.vx > 0;
+    // Airspeed = forward component of velocity
+    p.airspeed = p.vx * fwdX + p.vy * fwdY;
 
-    // X shoots in air
+    // Stall only after a long sustained nose-high + very low airspeed
+    // fwdY < -0.25 means nose >15° above horizon; airspeed must be nearly zero
+    if (fwdY < -0.25 && p.airspeed < STALL_SPEED) {
+      p.stallTimer++;
+    } else {
+      p.stallTimer = Math.max(0, p.stallTimer - 5);
+    }
+    if (p.stallTimer > 150) { // ~2.5 s of sustained near-zero airspeed nose-high
+      p.stalling = true;
+      p.stallStartY = p.y;
+      p.stallRecoverable = false;
+      p.stallTimer = 0;
+    }
+
+    // Shoot
     p.shootCooldown--;
     if (fireDown && p.shootCooldown <= 0) {
       spawnBullet(p);
@@ -774,29 +847,46 @@ function updatePlayer(p) {
   p.x += p.vx;
   p.y += p.vy;
 
-  // Wrap
-  if (p.x < -30) p.x = W+30;
-  if (p.x > W+30) p.x = -30;
-  // Ceiling
-  if (p.y < 5) { p.y=5; p.vy=Math.abs(p.vy)*0.4; }
-  // Ground collision
-  if (p.y >= GROUND_Y) {
-    if (p.airborne) {
-      if (p.speed > 3.5) {
-        spawnExplosion(p.x, GROUND_Y, p.color);
-        playExplode();
-        p.flagY = Math.min(1, p.flagY + 0.35);
-        p.vx = 0; p.speed = 0;
-        if(p.engineOn){ stopEngineSound(p.id); p.engineOn=false; }
-      }
-      p.airborne = false;
-      p.angle = 0;
+  if (p.x < -30) p.x = W + 30;
+  if (p.x > W + 30) p.x = -30;
+
+  // Ceiling → immediate stall
+  if (p.airborne && p.y <= 8) {
+    p.y = 8;
+    p.vy = Math.abs(p.vy) * 0.1;
+    if (!p.stalling) {
+      p.stalling = true;
+      p.stallStartY = 8;
+      p.stallRecoverable = false;
     }
-    p.y = GROUND_Y;
-    p.vy = 0;
   }
 
-  // Flag out
+  // Ground collision
+  if (p.airborne && p.y >= GROUND_Y) {
+    const impactSpd = Math.hypot(p.vx, p.vy);
+    if (impactSpd > 2.0) {
+      spawnExplosion(p.x, GROUND_Y, p.color);
+      playExplode();
+      p.flagY = Math.min(1, p.flagY + 0.35);
+      stopEngineSound(p.id); p.engineOn = false;
+      if (p.flagY >= 1) {
+        p.alive = false;
+      } else {
+        // Respawn at hangar after ~1.5 s
+        p.respawning = true;
+        p.respawnTimer = 90;
+        p.vx = 0; p.vy = 0;
+      }
+    } else {
+      // Soft landing — back on ground, engine off, needs restart
+      p.y = GROUND_Y; p.vy = 0;
+      p.airborne = false; p.stalling = false;
+      p.angle = p.initialFacingRight ? 0 : 180;
+      stopEngineSound(p.id); p.engineOn = false;
+    }
+  }
+
+  if (!p.airborne && !p.respawning) { p.y = GROUND_Y; p.vy = 0; }
   if (p.flagY >= 1) { p.alive = false; stopEngineSound(p.id); }
 }
 
