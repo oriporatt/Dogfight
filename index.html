@@ -1,0 +1,932 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Dogfight - Air Battles</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>✈</text></svg>">
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:#000; display:flex; justify-content:center; align-items:center; height:100vh; overflow:hidden; }
+canvas { display:block; cursor:default; }
+</style>
+</head>
+<body>
+<canvas id="game" width="640" height="480"></canvas>
+<script>
+'use strict';
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 640, H = 480;
+const GROUND_Y = H - 80;
+
+// ─── AUDIO ───────────────────────────────────────────────────────────────────
+const AC = new (window.AudioContext || window.webkitAudioContext)();
+function resumeAC() { if (AC.state === 'suspended') AC.resume(); }
+document.addEventListener('keydown', resumeAC);
+canvas.addEventListener('click', resumeAC);
+
+function playTone(freq, type, duration, vol=0.15, decay=true) {
+  try {
+    const o = AC.createOscillator();
+    const g = AC.createGain();
+    o.connect(g); g.connect(AC.destination);
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, AC.currentTime);
+    if (decay) g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + duration);
+    o.start(); o.stop(AC.currentTime + duration);
+  } catch(e) {}
+}
+function playShoot() { playTone(800,'sawtooth',0.08,0.1); }
+function playHit()   { playTone(200,'square',0.15,0.2); }
+function playExplode(){ playTone(80,'sawtooth',0.4,0.3); }
+function playEngine(on) { /* handled per-frame */ }
+
+// Engine node per player
+const engineNodes = [];
+function startEngineSound(id) {
+  stopEngineSound(id);
+  try {
+    const o = AC.createOscillator();
+    const g = AC.createGain();
+    o.connect(g); g.connect(AC.destination);
+    o.type = 'sawtooth';
+    o.frequency.value = 60 + id*20;
+    g.gain.setValueAtTime(0.04, AC.currentTime);
+    o.start();
+    engineNodes[id] = {o, g};
+  } catch(e) {}
+}
+function stopEngineSound(id) {
+  if (engineNodes[id]) {
+    try { engineNodes[id].g.gain.setValueAtTime(0.001, AC.currentTime); engineNodes[id].o.stop(AC.currentTime+0.1); } catch(e) {}
+    engineNodes[id] = null;
+  }
+}
+
+// ─── CONSTANTS ────────────────────────────────────────────────────────────────
+const GRAVITY     = 0.09;
+const THRUST      = 0.07;
+const DRAG        = 0.986;
+const TAKEOFF_SPD = 2.0;
+const MAX_SPD     = 4.5;
+const BULLET_SPD  = 6;
+const BULLET_LIFE = 75;
+const SHOOT_CD    = 20;
+const FLAG_HIT    = 0.13;
+const FLAG_RECOVER= 0.0008; // flags don't recover in original, but poles stay up
+
+const PLAYER_COLORS  = ['#4488ff','#ffcc00','#ff3333','#33cc33'];
+const PLAYER_NATIONS = ['usa','germany','japan','uk'];
+
+// Layout: buildings at exact positions matching screenshot
+// 4 buildings: far-left, center-left, center-right, far-right
+const BASES = [
+  { x:20,  w:72, h:48, flagX:90,  label:'USA' },
+  { x:400, w:60, h:40, flagX:388, label:'GER' },
+  { x:480, w:60, h:40, flagX:540, label:'JPN' },
+  { x:558, w:72, h:48, flagX:560, label:'UK'  },
+];
+// Better layout matching screenshots
+const BASES2 = [
+  { x:18,  w:72, h:48, poleX:90  },
+  { x:418, w:55, h:40, poleX:403 },
+  { x:490, w:55, h:40, poleX:548 },
+  { x:555, w:72, h:48, poleX:856 },
+];
+
+// Recompute base positions for N players spread evenly
+function getBase(i, total) {
+  const margin = 60;
+  const spacing = (W - margin*2) / (total - 1 || 1);
+  const x = margin + i * spacing - 36;
+  return { x: Math.round(x), w: 72, h: 48, poleX: Math.round(x + 36) };
+}
+
+// ─── STATE ───────────────────────────────────────────────────────────────────
+let STATE   = 'menu';   // menu | select | instructions | playing | gameover
+let numPlayers = 2;
+let players    = [];
+let bullets    = [];
+let pigeons    = [];
+let particles  = [];
+let stars      = [];
+let clouds     = [];
+let frame      = 0;
+let winner     = null;
+let roundWins  = [0,0,0,0];
+
+// Input
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.code] = true; keys[e.key] = true;
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+});
+window.addEventListener('keyup',   e => { keys[e.code] = false; keys[e.key] = false; });
+
+// [ccw, fire, cw]
+const BINDINGS = [
+  ['KeyZ','KeyX','KeyC'],
+  ['KeyB','KeyN','KeyM'],
+  ['ArrowLeft','ArrowDown','ArrowRight'],
+  ['Numpad1','Numpad2','Numpad3'],
+];
+
+// ─── INIT ─────────────────────────────────────────────────────────────────────
+function initStars() {
+  stars = Array.from({length:65}, () => ({
+    x: Math.random()*W, y: Math.random()*(GROUND_Y-30),
+    r: Math.random()<0.25 ? 1.5 : 1,
+    phase: Math.random()*Math.PI*2
+  }));
+}
+function initClouds() {
+  clouds = [
+    { x:120, y:150, scaleX:1.1, scaleY:1.0 },
+    { x:450, y:210, scaleX:0.9, scaleY:0.85 },
+  ];
+}
+
+function makePlayer(i) {
+  const base = getBase(i, numPlayers);
+  const facingRight = i < numPlayers/2;
+  return {
+    id:i, base,
+    x: base.x + base.w/2,
+    y: GROUND_Y,
+    vx:0, vy:0,
+    angle: facingRight ? 0 : 180,
+    speed:0,
+    airborne: false,
+    engineOn: false,
+    facingRight,
+    alive: true,
+    flagY: 0,
+    shootCooldown: 0,
+    stunTimer: 0,
+    color: PLAYER_COLORS[i],
+    nation: PLAYER_NATIONS[i],
+  };
+}
+
+function startRound() {
+  bullets=[];  particles=[];
+  frame=0; winner=null;
+  players = Array.from({length:numPlayers}, (_,i) => makePlayer(i));
+  engineNodes.forEach((_,i)=>stopEngineSound(i));
+  STATE = 'playing';
+}
+
+// ─── DRAWING ──────────────────────────────────────────────────────────────────
+function drawSky() {
+  const g = ctx.createLinearGradient(0,0,0,GROUND_Y);
+  g.addColorStop(0,'#010b20');
+  g.addColorStop(1,'#0b2060');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,GROUND_Y);
+  // top cyan strip (original has a thin bright strip at top)
+  ctx.fillStyle='#00bbcc';
+  ctx.fillRect(0,0,W,5);
+}
+
+function drawStars() {
+  stars.forEach(s => {
+    const a = 0.4 + 0.6*Math.abs(Math.sin(frame*0.04+s.phase));
+    ctx.fillStyle=`rgba(160,200,255,${a.toFixed(2)})`;
+    ctx.fillRect(s.x-s.r/2, s.y-s.r/2, s.r*2, s.r*2);
+  });
+}
+
+function drawMoon() {
+  ctx.save();
+  ctx.translate(310, 100);
+  ctx.fillStyle='#dde8aa';
+  ctx.beginPath(); ctx.arc(0,0,16,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#07194d';
+  ctx.beginPath(); ctx.arc(9,0,12,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawCloud(c) {
+  ctx.save();
+  ctx.translate(c.x, c.y);
+  ctx.scale(c.scaleX, c.scaleY);
+  const blobs = [{x:0,y:0,rx:60,ry:36},{x:-45,y:12,rx:38,ry:28},{x:50,y:14,rx:34,ry:26},{x:-15,y:16,rx:44,ry:24}];
+  ctx.fillStyle='rgba(30,160,148,0.9)';
+  blobs.forEach(b=>{
+    ctx.beginPath(); ctx.ellipse(b.x,b.y,b.rx,b.ry,0,0,Math.PI*2); ctx.fill();
+  });
+  ctx.restore();
+}
+
+function drawGround() {
+  // Grass
+  ctx.fillStyle='#2a6010';
+  ctx.fillRect(0,GROUND_Y,W,12);
+  // Road
+  ctx.fillStyle='#555566';
+  ctx.fillRect(0,GROUND_Y+12,W,68);
+  // Road line
+  ctx.fillStyle='#888899';
+  ctx.fillRect(0,GROUND_Y+13,W,2);
+  // Dashes
+  ctx.fillStyle='#aaaacc';
+  for(let x=0;x<W;x+=44) ctx.fillRect(x,GROUND_Y+43,22,4);
+}
+
+function drawBase(base, color, nation) {
+  const {x,w,h} = base;
+  const bx = x, by = GROUND_Y - h;
+  // Building shadow
+  ctx.fillStyle='rgba(0,0,0,0.3)';
+  ctx.fillRect(bx+4,by+4,w,h);
+  // Main building
+  ctx.fillStyle='#8b7040';
+  ctx.fillRect(bx,by,w,h);
+  // Roof
+  ctx.fillStyle='#6a5020';
+  ctx.fillRect(bx,by,w,10);
+  // Color stripe
+  ctx.fillStyle=color;
+  ctx.fillRect(bx+4,by+12,w-8,7);
+  // Windows
+  ctx.fillStyle='rgba(255,220,100,0.85)';
+  ctx.fillRect(bx+8,  by+h-22,14,12);
+  ctx.fillRect(bx+w-22,by+h-22,14,12);
+  // Door
+  ctx.fillStyle='#333';
+  ctx.fillRect(bx+w/2-6,by+h-18,12,18);
+}
+
+const FLAG_W=28, FLAG_H=18;
+function drawFlagOnPole(px, topY, flagY, nation, color) {
+  const poleBot = GROUND_Y - 8;
+  const poleTop = GROUND_Y - 95;
+  // Pole
+  ctx.strokeStyle='#aaaaaa';
+  ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(px,poleTop); ctx.lineTo(px,poleBot); ctx.stroke();
+  // Ball top
+  ctx.fillStyle='#dddddd';
+  ctx.beginPath(); ctx.arc(px,poleTop,3,0,Math.PI*2); ctx.fill();
+  // Flag position
+  const usableH = poleBot - poleTop - FLAG_H;
+  const fy = poleTop + flagY * usableH;
+  // Flag wave using sine
+  drawFlag(px+2, fy, nation, color, frame);
+}
+
+function drawFlag(x, y, nation, color, t=0) {
+  const w=FLAG_W, h=FLAG_H;
+  // Wave segments
+  const segs=6;
+  ctx.beginPath();
+  for(let i=0;i<=segs;i++){
+    const px=x+i*(w/segs);
+    const wave=Math.sin(t*0.1+i*0.8)*2.5*(i/segs);
+    if(i===0) ctx.moveTo(px,y+wave);
+    else ctx.lineTo(px,y+wave);
+  }
+  for(let i=segs;i>=0;i--){
+    const px=x+i*(w/segs);
+    const wave=Math.sin(t*0.1+i*0.8)*2.5*(i/segs);
+    ctx.lineTo(px,y+h+wave);
+  }
+  ctx.closePath();
+  ctx.fillStyle=color;
+  ctx.fill();
+  ctx.strokeStyle='rgba(0,0,0,0.3)'; ctx.lineWidth=0.5; ctx.stroke();
+  // Cross symbol
+  ctx.fillStyle='rgba(255,255,255,0.7)';
+  ctx.fillRect(x+w/2-2, y+2, 4, h-4);
+  ctx.fillRect(x+2, y+h/2-2, w-4, 4);
+}
+
+// Draw a biplane-style plane
+function drawPlane(p) {
+  if (!p.alive) return;
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  const rad = p.airborne ? (-p.angle * Math.PI/180) : 0;
+  ctx.rotate(rad);
+  if (!p.facingRight) ctx.scale(-1,1);
+
+  const c  = p.color;
+  const c2 = shadeColor(c,-40);
+
+  // Shadow
+  if(p.airborne){
+    ctx.fillStyle='rgba(0,0,0,0.15)';
+    ctx.save(); ctx.scale(1,0.3); ctx.beginPath(); ctx.ellipse(0,30,22,10,0,0,Math.PI*2); ctx.fill(); ctx.restore();
+  }
+
+  // Upper wing
+  ctx.fillStyle=c2;
+  ctx.fillRect(-6,-14,24,5);
+  // Struts
+  ctx.fillStyle='#888';
+  ctx.fillRect(4,-14,2,10); ctx.fillRect(12,-14,2,10);
+  // Body
+  ctx.fillStyle=c;
+  ctx.fillRect(-16,-5,34,10);
+  // Nose cowling
+  ctx.fillStyle=c2;
+  ctx.fillRect(14,-5,6,10);
+  // Prop
+  if(p.engineOn){
+    const a=frame*0.4;
+    ctx.strokeStyle='#ccc'; ctx.lineWidth=2;
+    ctx.save(); ctx.translate(20,0); ctx.rotate(a);
+    ctx.beginPath(); ctx.moveTo(0,-8); ctx.lineTo(0,8); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-6,0); ctx.lineTo(6,0); ctx.stroke();
+    ctx.restore();
+  } else {
+    ctx.fillStyle='#999';
+    ctx.fillRect(19,-7,3,14);
+  }
+  // Tail fin
+  ctx.fillStyle=c2;
+  ctx.beginPath();
+  ctx.moveTo(-16,0); ctx.lineTo(-16,-10); ctx.lineTo(-8,-4); ctx.lineTo(-8,0);
+  ctx.closePath(); ctx.fill();
+  // Lower stabilizer
+  ctx.fillStyle=c;
+  ctx.fillRect(-16,4,12,4);
+  // Cockpit
+  ctx.fillStyle='rgba(100,200,255,0.8)';
+  ctx.fillRect(0,-5,10,5);
+  ctx.fillStyle='rgba(200,240,255,0.5)';
+  ctx.fillRect(1,-4,8,3);
+  // Wheel struts (only on ground or low)
+  if(!p.airborne || p.y > GROUND_Y - 10){
+    ctx.fillStyle='#555';
+    ctx.fillRect(-4,5,3,8); ctx.fillRect(10,5,3,8);
+    ctx.fillStyle='#333';
+    ctx.beginPath(); ctx.arc(-3,13,4,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(11,13,4,0,Math.PI*2); ctx.fill();
+  }
+  // Engine exhaust
+  if(p.engineOn && p.airborne){
+    const elen=4+Math.random()*8;
+    const g2=ctx.createLinearGradient(-20,0,-20-elen,0);
+    g2.addColorStop(0,'rgba(255,150,0,0.9)');
+    g2.addColorStop(1,'rgba(255,80,0,0)');
+    ctx.fillStyle=g2;
+    ctx.fillRect(-20,-3,-(elen),6);
+  }
+
+  ctx.restore();
+}
+
+function shadeColor(hex, amt) {
+  const n=parseInt(hex.replace('#',''),16);
+  const r=Math.min(255,Math.max(0,((n>>16)&255)+amt));
+  const g2=Math.min(255,Math.max(0,((n>>8)&255)+amt));
+  const b=Math.min(255,Math.max(0,(n&255)+amt));
+  return `rgb(${r},${g2},${b})`;
+}
+
+function drawBullet(b) {
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  const a=Math.atan2(b.vy,b.vx);
+  ctx.rotate(a);
+  // tracer
+  const tg=ctx.createLinearGradient(-8,0,4,0);
+  tg.addColorStop(0,'rgba(255,200,0,0)');
+  tg.addColorStop(1,'rgba(255,240,100,1)');
+  ctx.fillStyle=tg;
+  ctx.fillRect(-8,-1.5,12,3);
+  // tip
+  ctx.fillStyle='#fff';
+  ctx.beginPath(); ctx.arc(4,0,2,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawPigeon(pg) {
+  if(!pg.alive) return;
+  ctx.save();
+  ctx.translate(pg.x, pg.y);
+  if(pg.vx < 0) ctx.scale(-1,1);
+  const wingUp = Math.sin(frame*0.25)*10 > 0;
+  ctx.fillStyle='#bbbbbb';
+  // Body
+  ctx.beginPath(); ctx.ellipse(0,0,9,5,0,0,Math.PI*2); ctx.fill();
+  // Head
+  ctx.fillStyle='#aaaaaa';
+  ctx.beginPath(); ctx.arc(9,-1,4,0,Math.PI*2); ctx.fill();
+  // Beak
+  ctx.fillStyle='#cc9900';
+  ctx.fillRect(12,-2,5,2);
+  // Wings
+  ctx.fillStyle='#999999';
+  if(wingUp){
+    ctx.beginPath(); ctx.moveTo(-4,0); ctx.lineTo(-4,-14); ctx.lineTo(6,-6); ctx.closePath(); ctx.fill();
+  } else {
+    ctx.beginPath(); ctx.moveTo(-4,0); ctx.lineTo(-4,8); ctx.lineTo(6,4); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawParticle(pt) {
+  const a = pt.life / pt.maxLife;
+  ctx.globalAlpha = a;
+  ctx.fillStyle = pt.color;
+  ctx.beginPath(); ctx.arc(pt.x,pt.y,pt.r*a+0.5,0,Math.PI*2); ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function spawnExplosion(x,y,color,count=14) {
+  for(let i=0;i<count;i++){
+    const ang=Math.random()*Math.PI*2, spd=1+Math.random()*4;
+    particles.push({
+      x, y,
+      vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd-1,
+      r:2+Math.random()*4,
+      color: Math.random()<0.5 ? color : (Math.random()<0.5?'#ff8800':'#ffdd00'),
+      life:25+Math.random()*20, maxLife:45
+    });
+  }
+  // smoke
+  for(let i=0;i<6;i++){
+    const ang=Math.random()*Math.PI*2, spd=0.5+Math.random()*1.5;
+    particles.push({
+      x:x+(Math.random()-0.5)*10, y,
+      vx:Math.cos(ang)*spd, vy:Math.sin(ang)*spd-0.5,
+      r:4+Math.random()*5,
+      color:'rgba(80,80,80,0.7)',
+      life:30+Math.random()*30, maxLife:60
+    });
+  }
+}
+
+// ─── HUD ──────────────────────────────────────────────────────────────────────
+function drawHUD() {
+  players.forEach((p,i) => {
+    const bx = p.base.x + p.base.w/2 - 16;
+    const by = GROUND_Y - p.base.h - 28;
+    ctx.fillStyle = p.color;
+    ctx.font = 'bold 11px monospace';
+    ctx.fillText(`P${i+1}`, bx, by);
+    if(!p.alive){
+      ctx.fillStyle='rgba(255,60,60,0.9)';
+      ctx.font = 'bold 11px monospace';
+      ctx.fillText('OUT', bx, by+14);
+    }
+    // Wins
+    ctx.fillStyle='#ffdd44';
+    ctx.font='10px monospace';
+    ctx.fillText('★'.repeat(roundWins[i]), bx, GROUND_Y - p.base.h - 38);
+  });
+}
+
+function drawSpeedIndicator(p) {
+  if(!p.alive || p.airborne) return;
+  const spd = Math.abs(p.speed);
+  const barW = 40;
+  const bx = p.x - barW/2;
+  const by = p.y - 25;
+  ctx.fillStyle='rgba(0,0,0,0.5)';
+  ctx.fillRect(bx,by,barW,6);
+  ctx.fillStyle = spd < TAKEOFF_SPD ? '#44ff44' : '#ffaa00';
+  ctx.fillRect(bx,by,barW*(spd/TAKEOFF_SPD),6);
+  ctx.strokeStyle='#888'; ctx.lineWidth=1;
+  ctx.strokeRect(bx,by,barW,6);
+}
+
+// ─── MENU ─────────────────────────────────────────────────────────────────────
+let menuHover = -1;
+canvas.addEventListener('mousemove', e=>{
+  const r=canvas.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*(W/r.width), my=(e.clientY-r.top)*(H/r.height);
+  menuHover=-1;
+  if(STATE==='menu'){
+    BTN_PLAYERS.forEach((b,i)=>{ if(mx>b.x&&mx<b.x+b.w&&my>b.y&&my<b.y+b.h) menuHover=i; });
+  }
+});
+canvas.addEventListener('click', e=>{
+  const r=canvas.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*(W/r.width), my=(e.clientY-r.top)*(H/r.height);
+  if(STATE==='menu'){
+    BTN_PLAYERS.forEach((b,i)=>{
+      if(mx>b.x&&mx<b.x+b.w&&my>b.y&&my<b.y+b.h){
+        numPlayers=b.n; STATE='instructions';
+      }
+    });
+  }
+  if(STATE==='instructions'){
+    if(mx>430&&mx<565&&my>65&&my<105){ startRound(); }
+  }
+  if(STATE==='gameover'){
+    if(mx>230&&mx<410&&my>290&&my<330){ STATE='menu'; roundWins=[0,0,0,0]; }
+    if(mx>230&&mx<410&&my>340&&my<380){ startRound(); }
+  }
+});
+window.addEventListener('keydown',e=>{
+  if(STATE==='instructions'&&(e.code==='Enter'||e.code==='Space')) startRound();
+  if(STATE==='gameover'&&(e.code==='Enter'||e.code==='Space')){ startRound(); }
+});
+
+const BTN_PLAYERS=[
+  {x:180,y:220,w:80,h:50,n:2,label:'2P'},
+  {x:280,y:220,w:80,h:50,n:3,label:'3P'},
+  {x:380,y:220,w:80,h:50,n:4,label:'4P'},
+];
+
+function drawMenu() {
+  drawSky(); drawStars(); drawMoon();
+  clouds.forEach(drawCloud);
+  drawGround();
+  for(let i=0;i<4;i++){
+    const base=getBase(i,4);
+    drawBase(base,PLAYER_COLORS[i],PLAYER_NATIONS[i]);
+    drawFlagOnPole(base.poleX, GROUND_Y, 0, PLAYER_NATIONS[i], PLAYER_COLORS[i]);
+  }
+
+  ctx.fillStyle='rgba(0,10,50,0.75)';
+  ctx.fillRect(100,80,440,290);
+  ctx.strokeStyle='#2266cc'; ctx.lineWidth=2;
+  ctx.strokeRect(100,80,440,290);
+
+  ctx.fillStyle='#88bbff';
+  ctx.font='bold 32px monospace';
+  ctx.textAlign='center';
+  ctx.fillText('DOGFIGHT',W/2,130);
+  ctx.font='16px monospace';
+  ctx.fillStyle='#aaddff';
+  ctx.fillText('Air Battles',W/2,158);
+
+  ctx.fillStyle='#ccddff';
+  ctx.font='15px monospace';
+  ctx.fillText('Select number of players:',W/2,205);
+
+  BTN_PLAYERS.forEach((b,i)=>{
+    ctx.fillStyle = menuHover===i ? 'rgba(80,140,255,0.8)':'rgba(30,60,160,0.8)';
+    ctx.fillRect(b.x,b.y,b.w,b.h);
+    ctx.strokeStyle=menuHover===i?'#88ccff':'#4477cc';
+    ctx.lineWidth=2; ctx.strokeRect(b.x,b.y,b.w,b.h);
+    ctx.fillStyle='#fff'; ctx.font='bold 22px monospace';
+    ctx.fillText(b.label,b.x+b.w/2,b.y+b.h/2+8);
+  });
+
+  ctx.fillStyle='#44ff88';
+  ctx.font='13px monospace';
+  ctx.fillText('May you catch many pigeons and rule the skies!',W/2,H-18);
+  ctx.textAlign='left';
+}
+
+function drawInstructions() {
+  drawSky(); drawStars(); drawMoon();
+  clouds.forEach(drawCloud);
+  drawGround();
+  for(let i=0;i<numPlayers;i++){
+    const base=getBase(i,numPlayers);
+    drawBase(base,PLAYER_COLORS[i],PLAYER_NATIONS[i]);
+    drawFlagOnPole(base.poleX, GROUND_Y, 0, PLAYER_NATIONS[i], PLAYER_COLORS[i]);
+  }
+
+  // Panel
+  ctx.fillStyle='rgba(0,10,50,0.8)';
+  ctx.fillRect(55,50,530,300);
+  ctx.strokeStyle='#3366aa'; ctx.lineWidth=2;
+  ctx.strokeRect(55,50,530,300);
+
+  // Continue button
+  ctx.fillStyle='rgba(60,60,100,0.9)';
+  ctx.fillRect(430,62,140,36);
+  ctx.strokeStyle='#aaa'; ctx.lineWidth=1;
+  ctx.strokeRect(430,62,140,36);
+  ctx.fillStyle='#ccc'; ctx.font='15px monospace'; ctx.textAlign='center';
+  ctx.fillText('continue >>',500,85);
+  ctx.textAlign='left';
+
+  ctx.fillStyle='#88aaee';
+  ctx.font='bold 26px monospace';
+  ctx.fillText('Instructions',75,96);
+
+  ctx.fillStyle='#aaccff';
+  ctx.font='14px monospace';
+  const lines=[
+    'Press fire to start your engine.',
+    'Turn to take off when going fast enough.',
+    'Climb too fast and you will stall.',
+    'When your flag reaches the ground, you are out.',
+  ];
+  lines.forEach((l,i)=>ctx.fillText(l,75,126+i*22));
+
+  // Key table header
+  ctx.fillStyle='#6688cc';
+  ctx.font='bold 12px monospace';
+  ctx.fillText('KEYS',75,225);
+  ctx.fillText('turn a-clockwise',185,225);
+  ctx.fillText('fire/start',355,225);
+  ctx.fillText('turn clockwise',475,225);
+
+  const rows=[
+    {label:'Player 1 ::',c:'#44ff44', keys:['Z','X','C']},
+    {label:'Player 2 ::',c:'#ffffff', keys:['B','N','M']},
+    {label:'Player 3 ::',c:'#ff4444', keys:['←','↓','→']},
+    {label:'Player 4 ::',c:'#ffffff', keys:['NUM-1','NUM-2','NUM-3']},
+  ];
+  rows.slice(0,numPlayers).forEach((row,i)=>{
+    ctx.fillStyle=row.c;
+    ctx.font=i===0?'bold 13px monospace':'13px monospace';
+    ctx.fillText(row.label,75,248+i*22);
+    ctx.fillStyle='#fff';
+    ctx.fillText(row.keys[0],260,248+i*22);
+    ctx.fillText(row.keys[1],380,248+i*22);
+    ctx.fillText(row.keys[2],500,248+i*22);
+  });
+
+  ctx.fillStyle='#88ff88';
+  ctx.font='14px monospace';
+  ctx.textAlign='center';
+  ctx.fillText('Press ENTER or SPACE to start',W/2,370);
+  ctx.fillStyle='#4488ff';
+  ctx.font='12px monospace';
+  ctx.fillText('May you catch many pigeons and rule the skies!',W/2,H-18);
+  ctx.textAlign='left';
+}
+
+function drawGameOver() {
+  ctx.fillStyle='rgba(0,0,0,0.65)';
+  ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffdd44';
+  ctx.font='bold 38px monospace';
+  const msg = winner!==null ? `Player ${winner+1} Wins!` : 'Draw!';
+  ctx.fillText(msg, W/2, 200);
+
+  ctx.fillStyle='#aaaaff';
+  ctx.font='16px monospace';
+  ctx.fillText('Round wins:', W/2, 245);
+  players.forEach((p,i)=>{
+    ctx.fillStyle=PLAYER_COLORS[i];
+    ctx.fillText(`P${i+1}: ${'★'.repeat(roundWins[i])}`, W/2-60+i*40, 270);
+  });
+
+  // Buttons
+  const btns=[{y:295,label:'Main Menu'},{y:345,label:'Play Again'}];
+  btns.forEach((b,i)=>{
+    ctx.fillStyle='rgba(40,60,160,0.85)';
+    ctx.fillRect(230,b.y,180,36);
+    ctx.strokeStyle='#4477cc'; ctx.lineWidth=2;
+    ctx.strokeRect(230,b.y,180,36);
+    ctx.fillStyle='#fff'; ctx.font='16px monospace';
+    ctx.fillText(b.label,W/2,b.y+24);
+  });
+  ctx.textAlign='left';
+}
+
+// ─── PLAYER PHYSICS ───────────────────────────────────────────────────────────
+function updatePlayer(p) {
+  if (!p.alive) return;
+
+  const [lk, fk, rk] = BINDINGS[p.id];
+  const fireDown = keys[fk];
+  const leftDown = keys[lk];
+  const rightDown = keys[rk];
+
+  if (!p.airborne) {
+    // X starts engine (one-way — stays on)
+    if (fireDown && !p.engineOn) {
+      p.engineOn = true;
+      startEngineSound(p.id);
+    }
+
+    if (p.engineOn) {
+      const dir = p.facingRight ? 1 : -1;
+      p.vx += dir * 0.07;
+    }
+    p.vx *= 0.98;
+    p.speed = Math.abs(p.vx);
+
+    // Z/C flip facing direction on ground
+    if (leftDown)  p.facingRight = false;
+    if (rightDown) p.facingRight = true;
+
+    if (p.speed >= TAKEOFF_SPD) {
+      p.airborne = true;
+      p.vy = -1.5;
+      p.angle = p.facingRight ? 20 : 160;
+    }
+
+    p.shootCooldown = SHOOT_CD;
+  } else {
+    // Engine locked at full thrust in air
+    p.engineOn = true;
+    const rad = p.angle * Math.PI / 180;
+    const fwdX = Math.cos(rad), fwdY = -Math.sin(rad);
+
+    p.vx += fwdX * THRUST;
+    p.vy += fwdY * THRUST;
+
+    // Z = pitch up (CCW), C = pitch down (CW) — naturally inverted for left-facing planes
+    const turnRate = 1.8;
+    if (leftDown)  p.angle += turnRate;
+    if (rightDown) p.angle -= turnRate;
+
+    // Gentle auto-level when no input
+    if (!leftDown && !rightDown) {
+      const target = p.facingRight ? 0 : 180;
+      let diff = target - p.angle;
+      while (diff >  180) diff -= 360;
+      while (diff < -180) diff += 360;
+      p.angle += diff * 0.02;
+    }
+
+    // Gravity
+    p.vy += GRAVITY;
+
+    // Wing lift — tuned so level flight at MAX_SPD cancels gravity
+    const fwdSpeed = p.vx * fwdX + p.vy * fwdY;
+    p.vy -= Math.max(0, fwdSpeed) * 0.020;
+
+    // Drag
+    p.vx *= DRAG; p.vy *= DRAG;
+
+    // Speed cap
+    p.speed = Math.hypot(p.vx, p.vy);
+    if (p.speed > MAX_SPD) {
+      p.vx = p.vx / p.speed * MAX_SPD;
+      p.vy = p.vy / p.speed * MAX_SPD;
+      p.speed = MAX_SPD;
+    }
+
+    // Kill lateral drift — WW1 aircraft fly where they point, not where momentum carries them
+    const latX = fwdY, latY = -fwdX;
+    const fComp = p.vx * fwdX + p.vy * fwdY;
+    const lComp = p.vx * latX + p.vy * latY;
+    p.vx = fwdX * fComp + latX * lComp * 0.15;
+    p.vy = fwdY * fComp + latY * lComp * 0.15;
+
+    // Sync facing direction with velocity
+    if (Math.abs(p.vx) > 0.3) p.facingRight = p.vx > 0;
+
+    // X shoots in air
+    p.shootCooldown--;
+    if (fireDown && p.shootCooldown <= 0) {
+      spawnBullet(p);
+      p.shootCooldown = SHOOT_CD;
+      playShoot();
+    }
+  }
+
+  p.x += p.vx;
+  p.y += p.vy;
+
+  // Wrap
+  if (p.x < -30) p.x = W+30;
+  if (p.x > W+30) p.x = -30;
+  // Ceiling
+  if (p.y < 5) { p.y=5; p.vy=Math.abs(p.vy)*0.4; }
+  // Ground collision
+  if (p.y >= GROUND_Y) {
+    if (p.airborne) {
+      if (p.speed > 3.5) {
+        spawnExplosion(p.x, GROUND_Y, p.color);
+        playExplode();
+        p.flagY = Math.min(1, p.flagY + 0.35);
+        p.vx = 0; p.speed = 0;
+        if(p.engineOn){ stopEngineSound(p.id); p.engineOn=false; }
+      }
+      p.airborne = false;
+      p.angle = 0;
+    }
+    p.y = GROUND_Y;
+    p.vy = 0;
+  }
+
+  // Flag out
+  if (p.flagY >= 1) { p.alive = false; stopEngineSound(p.id); }
+}
+
+function spawnBullet(p) {
+  const rad = p.angle * Math.PI / 180;
+  const fwdX = Math.cos(rad), fwdY = -Math.sin(rad);
+  bullets.push({
+    x: p.x + fwdX * 22,
+    y: p.y + fwdY * 22,
+    vx: fwdX * BULLET_SPD + p.vx * 0.3,
+    vy: fwdY * BULLET_SPD + p.vy * 0.3,
+    owner: p.id,
+    life: BULLET_LIFE,
+  });
+}
+
+function updateBullets() {
+  bullets = bullets.filter(b => {
+    b.x+=b.vx; b.y+=b.vy;
+    b.life--;
+    if(b.life<=0||b.y>GROUND_Y||b.y<0||b.x<-10||b.x>W+10) return false;
+    // vs players
+    for(const p of players){
+      if(p.id===b.owner||!p.alive) continue;
+      if(Math.abs(b.x-p.x)<18&&Math.abs(b.y-p.y)<14){
+        p.flagY=Math.min(1,p.flagY+FLAG_HIT);
+        spawnExplosion(b.x,b.y,'#ffaa00',8);
+        playHit();
+        return false;
+      }
+    }
+    // vs pigeons
+    for(const pg of pigeons){
+      if(!pg.alive) continue;
+      if(Math.abs(b.x-pg.x)<12&&Math.abs(b.y-pg.y)<10){
+        pg.alive=false;
+        spawnExplosion(pg.x,pg.y,'#cccccc',8);
+        playExplode();
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+function updatePigeons() {
+  pigeons.forEach(pg=>{
+    if(!pg.alive) return;
+    pg.x+=pg.vx;
+    pg.y+=Math.sin(frame*0.06+pg.x*0.01)*0.4;
+    if(pg.x<-40||pg.x>W+40) pg.alive=false;
+  });
+  pigeons=pigeons.filter(p=>p.alive);
+  while(pigeons.length<3){
+    const dir=Math.random()<0.5?1:-1;
+    pigeons.push({
+      x:dir>0?-20:W+20,
+      y:60+Math.random()*(GROUND_Y-120),
+      vx:dir*(0.7+Math.random()*0.8),
+      alive:true
+    });
+  }
+}
+
+function updateParticles() {
+  particles=particles.filter(pt=>{
+    pt.x+=pt.vx; pt.y+=pt.vy; pt.vy+=0.06;
+    pt.vx*=0.98; pt.life--;
+    return pt.life>0;
+  });
+}
+
+function checkGameOver() {
+  const alive=players.filter(p=>p.alive);
+  if(alive.length<=1){
+    winner=alive.length===1?alive[0].id:null;
+    if(winner!==null) roundWins[winner]++;
+    STATE='gameover';
+    engineNodes.forEach((_,i)=>stopEngineSound(i));
+  }
+}
+
+// ─── MAIN LOOP ────────────────────────────────────────────────────────────────
+function update() {
+  frame++;
+  if(STATE==='playing'){
+    players.forEach(updatePlayer);
+    updateBullets();
+    updatePigeons();
+    updateParticles();
+    checkGameOver();
+  }
+}
+
+function draw() {
+  ctx.clearRect(0,0,W,H);
+
+  if(STATE==='menu'){
+    drawMenu(); return;
+  }
+  if(STATE==='instructions'){
+    drawInstructions(); return;
+  }
+
+  // Playing / gameover
+  drawSky(); drawStars(); drawMoon();
+  clouds.forEach(drawCloud);
+  drawGround();
+
+  // Bases & poles
+  for(let i=0;i<numPlayers;i++){
+    const p=players[i];
+    drawBase(p.base, p.color, p.nation);
+    drawFlagOnPole(p.base.poleX, GROUND_Y, p.flagY, p.nation, p.color);
+  }
+
+  particles.forEach(drawParticle);
+  pigeons.forEach(drawPigeon);
+  bullets.forEach(drawBullet);
+  players.forEach(p=>{ drawPlane(p); drawSpeedIndicator(p); });
+  drawHUD();
+
+  if(STATE==='gameover') drawGameOver();
+}
+
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+
+// ─── BOOT ─────────────────────────────────────────────────────────────────────
+initStars(); initClouds();
+loop();
+</script>
+</body>
+</html>
